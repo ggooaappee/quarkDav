@@ -231,28 +231,51 @@ export async function handleDav(request, quark, {
         return new Response(null, { status: 302, headers: { Location: link } });
       }
 
-      // Proxy mode: fetch Quark's CDN and stream back, honoring Range for seeking.
-      const up = {};
-      const range = request.headers.get('range');
-      if (range) up.Range = range;
-      let upstream;
-      try {
-        upstream = await fetch(link, { method: 'GET', headers: up, redirect: 'follow' });
-      } catch (e) {
-        throw Object.assign(new Error('upstream fetch failed: ' + e.message), { status: 502 });
+      // Proxy mode with multi-connection aggregation: Quark CDN throttles
+      // each single connection, so split the requested range into parallel
+      // chunk fetches and stream them back in order as one 206 response.
+      const total = item.size || 0;
+      let start = 0, end = total - 1;
+      const m = /^bytes=(\d*)-(\d*)$/.exec((request.headers.get('range') || '').trim());
+      if (m) {
+        if (m[1]) start = Number(m[1]);
+        if (m[2]) end = Math.min(Number(m[2]), total - 1);
+        if (!m[1] && m[2]) { start = Math.max(0, total - Number(m[2])); end = total - 1; }
       }
-      const out = new Headers();
-      for (const h of ['content-type', 'content-length', 'content-range', 'etag', 'last-modified']) {
-        const v = upstream.headers.get(h);
-        if (v) out.set(h, v);
-      }
-      out.set('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
-
-      if (request.method === 'HEAD' || !upstream.body) {
-        if (upstream.body) { try { await upstream.body.cancel(); } catch {} }
-        return new Response(null, { status: upstream.status, headers: out });
-      }
-      return new Response(upstream.body, { status: upstream.status, headers: out });
+      if (!total || start > end) return text(416, 'Range not satisfiable', { 'Content-Range': `bytes */${total}` });
+      // Cap one response window; players re-request with Range as they play.
+      const WINDOW = 32 * 1024 * 1024;
+      end = Math.min(end, start + WINDOW - 1);
+      const CHUNK = 2 * 1024 * 1024, PAR = 8;
+      const headers = {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(end - start + 1),
+        'Content-Range': `bytes ${start}-${end}/${total}`,
+        'Accept-Ranges': 'bytes',
+      };
+      if (request.method === 'HEAD') return new Response(null, { status: 206, headers });
+      const fetchChunk = async (a, b) => {
+        const r = await fetch(link, { headers: { Range: `bytes=${a}-${b}` }, redirect: 'follow' });
+        if (!r.ok && r.status !== 206) throw new Error('upstream ' + r.status);
+        return new Uint8Array(await r.arrayBuffer());
+      };
+      let pos = start;
+      const stream = new ReadableStream({
+        async pull(ctrl) {
+          if (pos > end) { ctrl.close(); return; }
+          const batch = [];
+          for (let i = 0; i < PAR && pos + i * CHUNK <= end; i++) {
+            const a = pos + i * CHUNK, b = Math.min(a + CHUNK - 1, end);
+            batch.push(fetchChunk(a, b));
+          }
+          try {
+            for (const buf of await Promise.all(batch)) ctrl.enqueue(buf);
+          } catch (e) { ctrl.error(e); return; }
+          pos += batch.length * CHUNK;
+          if (pos > end) ctrl.close();
+        },
+      });
+      return new Response(stream, { status: 206, headers });
     }
 
     return text(405, 'Method not allowed', { 'Content-Length': '0' });
