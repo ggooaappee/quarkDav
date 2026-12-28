@@ -13,7 +13,8 @@
 //   proxy:    stream through us (200/206). Needed only for clients that refuse
 //             to follow redirects; on Workers it risks being cut off mid-play.
 const cache = new Map(); // fid -> { ts, files[] }
-const CACHE_TTL = 30_000;
+const CACHE_TTL = 600_000;
+const linkCache = new Map(); // fid -> {ts, link}
 const CACHE_MAX = 200; // Worker isolate memory is capped at 128MB — keep it bounded.
 
 function cacheGet(fid) {
@@ -224,7 +225,10 @@ export async function handleDav(request, quark, {
     if (request.method === 'GET' || request.method === 'HEAD') {
       const item = await resolvePath(quark, p, budget);
       if (item.isdir === 1) return text(405, 'Directory', { 'Content-Length': '0' });
-      const link = await quark.getLink(item.fid);
+      let link = null;
+      const lc = linkCache.get(item.fid);
+      if (lc && Date.now() - lc.ts < 600_000) link = lc.link;
+      else { link = await quark.getLink(item.fid); if (link) linkCache.set(item.fid, { ts: Date.now(), link }); }
       if (!link) throw Object.assign(new Error('no link'), { status: 404 });
 
       if (mode !== 'proxy') {
